@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multi-agent-pipeline"
+version = "0.1.0"
+description = "LangGraph multi-agent pipeline: plan, parallel research, write, LLM judge, failure handling"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=2.18",
+    "langgraph>=1.0",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["agent_pipeline*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
