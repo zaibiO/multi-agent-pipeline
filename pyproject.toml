@@ -9,7 +9,9 @@ description = "LangGraph multi-agent pipeline: plan, parallel research, write, L
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=2.18",
+    "ddgs>=9.0",
+    "openai>=1.40",
+    "python-dotenv>=1.0",
     "langgraph>=1.0",
     "pydantic>=2.7",
 ]

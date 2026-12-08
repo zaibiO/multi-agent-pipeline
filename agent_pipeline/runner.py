@@ -6,7 +6,10 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from collections.abc import Callable
+
 from agent_pipeline.graph import Settings, build_graph
+from agent_pipeline.search import web_search
 from agent_pipeline.schemas import JudgeVerdict, WorkerResult
 
 
@@ -23,8 +26,14 @@ class PipelineOutput:
     error: str | None = None
 
 
-def run_pipeline(task: str, llm: Any, settings: Settings = Settings(), max_concurrency: int = 4) -> PipelineOutput:
-    graph = build_graph(llm, settings)
+def run_pipeline(
+    task: str,
+    llm: Any,
+    settings: Settings = Settings(),
+    max_concurrency: int = 3,  # free models allow ~20 requests/minute; keep bursts small
+    searcher: Callable = web_search,
+) -> PipelineOutput:
+    graph = build_graph(llm, settings, searcher)
     started = time.perf_counter()
     state: dict[str, Any] = {"task": task, "results": [], "events": []}
     error = None

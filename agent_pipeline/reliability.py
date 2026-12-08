@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-import anthropic
+import openai
 
 T = TypeVar("T")
 
@@ -27,19 +27,20 @@ class RetriesExhausted(Exception):
 
 def is_transient(exc: BaseException) -> bool:
     """Retry rate limits, overloads, server errors, timeouts and dropped connections.
-    Never retry bad requests, auth errors, or refusals: the same call fails the same way."""
-    if isinstance(exc, (TransientError, anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError)):
+    Never retry bad requests, auth errors, or invalid output: the same call fails the same way."""
+    if isinstance(exc, (TransientError, openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError)):
         return True
-    if isinstance(exc, anthropic.APIStatusError):
+    if isinstance(exc, openai.APIStatusError):
         return exc.status_code in (408, 409, 429) or exc.status_code >= 500
     return False
 
 
 @dataclass(frozen=True)
 class RetrySettings:
-    max_attempts: int = 3
-    base_delay: float = 1.0
-    max_delay: float = 20.0
+    # Free OpenRouter models allow about 20 requests a minute, so back off generously.
+    max_attempts: int = 4
+    base_delay: float = 2.0
+    max_delay: float = 30.0
 
 
 def call_with_retries(

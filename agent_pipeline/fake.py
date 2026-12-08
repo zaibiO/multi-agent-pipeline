@@ -6,6 +6,12 @@ import re
 
 from agent_pipeline.llm import TextResult, Usage
 from agent_pipeline.schemas import CriterionScore, JudgeVerdict, Plan, SubTask
+from agent_pipeline.search import SearchHit
+
+
+def fake_search(query: str, max_results: int = 5) -> list[SearchHit]:
+    """Offline stand-in for web search."""
+    return [SearchHit(title=f"About {query[:40]}", url="https://example.com/source", snippet="A relevant fact.")]
 
 CRITERIA = ("coverage", "grounding", "clarity", "honesty")
 

@@ -1,26 +1,36 @@
-"""Claude access for every agent, through the official Anthropic SDK."""
+"""LLM access for every agent: OpenRouter's OpenAI-compatible API, free models by default.
+
+Override the model with OPENROUTER_MODEL and the fallbacks with OPENROUTER_FALLBACK_MODELS.
+"""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-import anthropic
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-DEFAULT_MODEL = os.environ.get("PIPELINE_MODEL", "claude-opus-5-5")
-# On a safety-classifier refusal, the API re-runs the request on a fallback model in the same call.
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-WEB_SEARCH_TOOL = {"type": "web_search_20260209", "name": "web_search", "max_uses": 5}
+from agent_pipeline.reliability import TransientError
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+# OpenRouter tries these in order when the main model is rate-limited or down.
+DEFAULT_FALLBACKS = ("google/gemma-4-31b-it:free", "nvidia/nemotron-3-ultra-550b-a55b:free")
 
 T = TypeVar("T", bound=BaseModel)
 
 
 class LLMError(RuntimeError):
-    """A non-retryable model failure (refusal, truncated or unparseable output)."""
+    """A non-retryable model failure, such as output that never validates."""
+
+
+class EmptyResponseError(TransientError):
+    """Free providers sometimes answer 200 with an error body and no choices; worth retrying."""
 
 
 @dataclass
@@ -40,74 +50,84 @@ class Usage:
         with self._lock:
             row = self.by_role[role]
             row["calls"] += 1
-            row["input_tokens"] += (getattr(usage, "input_tokens", 0) or 0) + (getattr(usage, "cache_read_input_tokens", 0) or 0)
-            row["output_tokens"] += getattr(usage, "output_tokens", 0) or 0
+            row["input_tokens"] += getattr(usage, "prompt_tokens", 0) or 0
+            row["output_tokens"] += getattr(usage, "completion_tokens", 0) or 0
 
     def as_dict(self) -> dict[str, dict[str, int]]:
         with self._lock:
             return {role: dict(row) for role, row in self.by_role.items()}
 
 
-def _check_stop(response: Any) -> None:
-    if response.stop_reason == "refusal":
-        raise LLMError(f"Request was declined: {response.stop_details}")
-    if response.stop_reason == "max_tokens":
-        raise LLMError("Response was cut off at max_tokens")
+def model_settings() -> tuple[str, list[str]]:
+    model = os.environ.get("OPENROUTER_MODEL", DEFAULT_MODEL)
+    env_fallbacks = os.environ.get("OPENROUTER_FALLBACK_MODELS")
+    fallbacks = env_fallbacks.split(",") if env_fallbacks is not None else list(DEFAULT_FALLBACKS)
+    return model, [m.strip() for m in fallbacks if m.strip() and m.strip() != model]
+
+
+def extract_json(text: str) -> str:
+    """Pull the JSON object out of a reply that may wrap it in prose or a code fence."""
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON object found in the reply")
+    return text[start : end + 1]
 
 
 class LLM:
-    def __init__(self, client: anthropic.Anthropic | None = None, model: str = DEFAULT_MODEL, timeout: float = 180.0):
-        # The pipeline's retry layer owns retries, so the SDK's own retries are off.
-        self.client = client or anthropic.Anthropic(max_retries=0, timeout=timeout)
-        self.model = model
+    def __init__(self, client: Any = None, model: str | None = None, timeout: float = 180.0):
+        if client is None:
+            from dotenv import load_dotenv
+            from openai import OpenAI
+
+            load_dotenv()
+            key = os.environ.get("OPENROUTER_API_KEY")
+            if not key:
+                raise SystemExit("OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key from https://openrouter.ai/keys")
+            # The pipeline's retry layer owns retries, so the SDK's own retries are off.
+            client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=key, max_retries=0, timeout=timeout,
+                            default_headers={"X-Title": "multi-agent-pipeline"})
+        self.client = client
+        self.model, self.fallbacks = model_settings()
+        if model:
+            self.model = model
         self.usage = Usage()
 
-    def structured(self, *, role: str, system: str, prompt: str, schema: type[T], effort: str = "medium", max_tokens: int = 16000) -> T:
-        response = self.client.beta.messages.parse(
+    def _chat(self, role: str, messages: list[dict], max_tokens: int, **extra: Any) -> str:
+        response = self.client.chat.completions.create(
             model=self.model,
+            messages=messages,
             max_tokens=max_tokens,
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
-            output_config={"effort": effort},
-            output_format=schema,
-            system=system,
-            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+            extra_body={"models": [self.model, *self.fallbacks]} if self.fallbacks else None,
+            **extra,
         )
-        self.usage.add(role, response.usage)
-        _check_stop(response)
-        if response.parsed_output is None:
-            raise LLMError("No structured output in response")
-        return response.parsed_output
+        if not getattr(response, "choices", None):
+            raise EmptyResponseError(f"provider returned no choices: {getattr(response, 'model_extra', None)}")
+        self.usage.add(role, getattr(response, "usage", None))
+        return response.choices[0].message.content or ""
 
-    def text(self, *, role: str, system: str, prompt: str, effort: str = "medium", web_search: bool = False, max_tokens: int = 16000) -> TextResult:
-        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
-        extra = {"tools": [WEB_SEARCH_TOOL]} if web_search else {}
-        parts: list[str] = []
-        sources: dict[str, None] = {}
-        for _ in range(6):  # a long server-tool turn can pause; resume it a few times
-            response = self.client.beta.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                betas=[FALLBACK_BETA],
-                fallbacks="default",
-                output_config={"effort": effort},
-                system=system,
-                messages=messages,
-                **extra,
-            )
-            self.usage.add(role, response.usage)
-            for block in response.content:
-                if block.type == "text":
-                    parts.append(block.text)
-                    for citation in getattr(block, "citations", None) or []:
-                        if getattr(citation, "url", None):
-                            sources.setdefault(citation.url, None)
-                elif block.type == "web_search_tool_result" and isinstance(block.content, list):
-                    for result in block.content:
-                        if getattr(result, "url", None):
-                            sources.setdefault(result.url, None)
-            if response.stop_reason != "pause_turn":
-                break
-            messages = [*messages, {"role": "assistant", "content": response.content}]
-        _check_stop(response)
-        return TextResult(text="".join(parts).strip(), sources=list(sources))
+    def structured(self, *, role: str, system: str, prompt: str, schema: type[T], max_tokens: int = 4096) -> T:
+        """JSON validated against ``schema``; the model gets one chance to repair invalid output."""
+        messages: list[dict] = [
+            {"role": "system", "content": f"{system}\n\nReply with only a JSON object that matches this JSON Schema, and no other text:\n{json.dumps(schema.model_json_schema())}"},
+            {"role": "user", "content": prompt},
+        ]
+        for attempt in (1, 2):
+            text = self._chat(role, messages, max_tokens, response_format={"type": "json_object"})
+            try:
+                return schema.model_validate_json(extract_json(text))
+            except (ValueError, ValidationError) as exc:
+                if attempt == 2:
+                    raise LLMError(f"{role}: model did not return valid {schema.__name__} JSON: {exc}") from exc
+                messages += [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": f"That reply was not valid: {exc}. Reply again with only the corrected JSON object."},
+                ]
+        raise AssertionError("unreachable")
+
+    def text(self, *, role: str, system: str, prompt: str, max_tokens: int = 4096) -> TextResult:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        return TextResult(text=self._chat(role, messages, max_tokens).strip())

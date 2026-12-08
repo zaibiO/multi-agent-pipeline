@@ -37,25 +37,27 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-subtasks", type=int, default=4)
     parser.add_argument("--threshold", type=int, default=4, help="minimum judge score (1-5) on every criterion")
     parser.add_argument("--max-rounds", type=int, default=2)
-    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--concurrency", type=int, default=3, help="parallel workers (free models allow ~20 requests/minute)")
     parser.add_argument("--out", help="write the report to this Markdown file")
     parser.add_argument("--trace", help="write the full run (events, workers, verdict) to this JSON file")
     args = parser.parse_args(argv)
 
     settings = Settings(max_subtasks=args.max_subtasks, pass_threshold=args.threshold, max_rounds=args.max_rounds, web_search=not args.no_web)
     if args.demo:
-        from agent_pipeline.fake import ScriptedLLM
+        from agent_pipeline.fake import ScriptedLLM, fake_search
 
-        llm = ScriptedLLM()
+        llm, searcher = ScriptedLLM(), fake_search
         settings = replace(settings, retry=replace(settings.retry, base_delay=0.01))
     else:
         from agent_pipeline.llm import LLM
+        from agent_pipeline.search import web_search
 
-        llm = LLM()
+        llm, searcher = LLM(), web_search
+        print(f"model: {llm.model}  fallbacks: {', '.join(llm.fallbacks) or 'none'}", file=sys.stderr)
     if args.chaos:
         llm = ChaosLLM(llm, args.chaos, seed=7)
 
-    out = run_pipeline(args.task, llm, settings, args.concurrency)
+    out = run_pipeline(args.task, llm, settings, args.concurrency, searcher)
     print(out.report or "(no report)")
     print_summary(out)
     if args.out:

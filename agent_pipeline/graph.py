@@ -13,6 +13,7 @@ from langgraph.types import RetryPolicy, Send
 from agent_pipeline import prompts
 from agent_pipeline.reliability import RetriesExhausted, RetrySettings, call_with_retries, is_transient
 from agent_pipeline.schemas import JudgeVerdict, Plan, SubTask, WorkerResult
+from agent_pipeline.search import format_hits, web_search
 
 
 @dataclass(frozen=True)
@@ -21,11 +22,8 @@ class Settings:
     pass_threshold: int = 4  # every rubric criterion must score at least this (1-5)
     max_rounds: int = 2  # judge-driven revision rounds after the first draft
     min_success_ratio: float = 0.5  # below this share of successful workers, stop instead of writing
-    web_search: bool = True
-    planner_effort: str = "high"
-    worker_effort: str = "medium"
-    writer_effort: str = "high"
-    judge_effort: str = "high"
+    web_search: bool = True  # free DuckDuckGo search for workers
+    search_results: int = 5
     retry: RetrySettings = field(default_factory=RetrySettings)
 
 
@@ -55,7 +53,7 @@ def _format_findings(results: list[WorkerResult]) -> str:
     return "\n\n".join(blocks)
 
 
-def build_graph(llm: Any, settings: Settings = Settings()):
+def build_graph(llm: Any, settings: Settings = Settings(), searcher=web_search):
     # --- nodes ------------------------------------------------------------------------
 
     def plan(state: PipelineState) -> dict:
@@ -67,7 +65,6 @@ def build_graph(llm: Any, settings: Settings = Settings()):
                     system=prompts.PLANNER.format(max_subtasks=settings.max_subtasks),
                     prompt=state["task"],
                     schema=Plan,
-                    effort=settings.planner_effort,
                 ),
                 settings.retry,
             )
@@ -83,25 +80,34 @@ def build_graph(llm: Any, settings: Settings = Settings()):
     def worker(payload: dict) -> dict:
         subtask: SubTask = payload["subtask"]
         started = time.perf_counter()
+        hits, search_error = [], None
+        if settings.web_search:
+            try:
+                hits = searcher(subtask.question, settings.search_results)
+            except Exception as exc:  # noqa: BLE001 - search is best-effort; the worker carries on without it
+                search_error = f"{type(exc).__name__}: {exc}"
+        context = (
+            f"<search_results>\n{format_hits(hits)}\n</search_results>"
+            if hits
+            else "No web search results are available. Answer from your own knowledge and say that you did."
+        )
+        prompt = f"<overall_task>{payload['task']}</overall_task>\n<your_question>{subtask.question}</your_question>\n\n{context}"
         try:
             out, attempts = call_with_retries(
-                lambda: llm.text(
-                    role="worker",
-                    system=prompts.WORKER,
-                    prompt=f"<overall_task>{payload['task']}</overall_task>\n<your_question>{subtask.question}</your_question>",
-                    effort=settings.worker_effort,
-                    web_search=settings.web_search,
-                ),
+                lambda: llm.text(role="worker", system=prompts.WORKER, prompt=prompt),
                 settings.retry,
             )
             result = WorkerResult(subtask_id=subtask.id, question=subtask.question, round=payload["round"], status="ok",
-                                  findings=out.text, sources=out.sources, attempts=attempts)
+                                  findings=out.text, sources=[h.url for h in hits] or out.sources, attempts=attempts)
         except RetriesExhausted as exc:
             # Isolate the failure: record it and let the other workers' results carry on.
             result = WorkerResult(subtask_id=subtask.id, question=subtask.question, round=payload["round"], status="failed",
                                   attempts=exc.attempts, error=str(exc.cause))
         result.duration_ms = round((time.perf_counter() - started) * 1000, 1)
-        return {"results": [result], "events": [_event(f"worker:{subtask.id}", started, status=result.status, attempts=result.attempts)]}
+        event = _event(f"worker:{subtask.id}", started, status=result.status, attempts=result.attempts, search_hits=len(hits))
+        if search_error:
+            event["search_error"] = search_error
+        return {"results": [result], "events": [event]}
 
     def gate(state: PipelineState) -> dict:
         started = time.perf_counter()
@@ -123,7 +129,7 @@ def build_graph(llm: Any, settings: Settings = Settings()):
             prompt += f"\n\n<previous_draft>\n{state['draft']}\n</previous_draft>\n<reviewer_feedback>\n{feedback}\n</reviewer_feedback>"
         # No try/except: transient errors are retried by LangGraph's RetryPolicy on this
         # node; anything else fails the run, because there is no report without a writer.
-        out = llm.text(role="writer", system=prompts.WRITER, prompt=prompt, effort=settings.writer_effort)
+        out = llm.text(role="writer", system=prompts.WRITER, prompt=prompt)
         return {"draft": out.text, "events": [_event("write", started, round=state["round"], chars=len(out.text))]}
 
     def judge(state: PipelineState) -> dict:
@@ -135,7 +141,6 @@ def build_graph(llm: Any, settings: Settings = Settings()):
                     system=prompts.JUDGE,
                     prompt=f"<task>{state['task']}</task>\n\n<findings>\n{_format_findings(state['results'])}\n</findings>\n\n<report>\n{state['draft']}\n</report>",
                     schema=JudgeVerdict,
-                    effort=settings.judge_effort,
                 ),
                 settings.retry,
             )

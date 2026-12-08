@@ -6,6 +6,7 @@ from agent_pipeline.fake import ScriptedLLM
 from agent_pipeline.graph import Settings
 from agent_pipeline.reliability import RetriesExhausted, RetrySettings, TransientError, call_with_retries
 from agent_pipeline.runner import run_pipeline
+from agent_pipeline.search import SearchHit
 
 FAST = Settings(web_search=False, retry=RetrySettings(max_attempts=3, base_delay=0.001, max_delay=0.002))
 
@@ -123,6 +124,64 @@ def test_judge_failure_returns_unjudged_report():
     llm = FlakyLLM(ScriptedLLM(), lambda role, kw: role == "judge")
     out = run_pipeline("task", llm, FAST)
     assert out.status == "unjudged" and out.report
+
+
+def test_workers_use_search_results_as_sources():
+    llm = ScriptedLLM(judge_scores=(5,))
+    queries = []
+
+    def searcher(query, k):
+        queries.append(query)
+        return [SearchHit(title="t", url=f"https://src.example/{len(queries)}", snippet="fact")]
+
+    out = run_pipeline("task", llm, replace(FAST, web_search=True), searcher=searcher)
+    assert len(queries) == 3
+    assert all(r.sources and r.sources[0].startswith("https://src.example/") for r in out.results)
+
+
+def test_search_outage_does_not_fail_workers():
+    def broken_search(query, k):
+        raise ConnectionError("search is down")
+
+    out = run_pipeline("task", ScriptedLLM(judge_scores=(5,)), replace(FAST, web_search=True), searcher=broken_search)
+    assert out.status == "ok"
+    assert all(e.get("search_error", "").startswith("ConnectionError") for e in out.events if e["node"].startswith("worker:"))
+
+
+def test_llm_wrapper_repairs_json_and_uses_fallback_models(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_pipeline.llm import LLM
+    from agent_pipeline.schemas import Plan
+
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_FALLBACK_MODELS", raising=False)
+    replies = ["not json", '{"subtasks": [{"id": "a", "question": "q", "why": "w"}]}']
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=replies.pop(0)))], usage=usage)
+
+    llm = LLM(client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+    plan = llm.structured(role="planner", system="s", prompt="p", schema=Plan)
+    assert plan.subtasks[0].id == "a"
+    assert calls[0]["model"].endswith(":free")
+    assert calls[0]["extra_body"]["models"][0] == calls[0]["model"]
+    assert llm.usage.as_dict()["planner"] == {"calls": 2, "input_tokens": 20, "output_tokens": 10}
+
+
+def test_empty_provider_response_is_transient():
+    from types import SimpleNamespace
+
+    from agent_pipeline.llm import LLM
+    from agent_pipeline.reliability import is_transient
+
+    llm = LLM(client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: SimpleNamespace(choices=None)))))
+    with pytest.raises(Exception) as info:
+        llm.text(role="worker", system="s", prompt="p")
+    assert is_transient(info.value)
 
 
 def test_call_with_retries_backs_off_then_raises():
