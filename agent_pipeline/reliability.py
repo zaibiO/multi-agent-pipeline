@@ -25,9 +25,16 @@ class RetriesExhausted(Exception):
         self.attempts = attempts
 
 
+def is_daily_quota(exc: BaseException) -> bool:
+    """OpenRouter's free tier has a per-day request cap, reported as a 429 like ordinary rate limits."""
+    return "per-day" in str(exc) or "per day" in str(exc).lower()
+
+
 def is_transient(exc: BaseException) -> bool:
     """Retry rate limits, overloads, server errors, timeouts and dropped connections.
     Never retry bad requests, auth errors, or invalid output: the same call fails the same way."""
+    if isinstance(exc, openai.RateLimitError) and is_daily_quota(exc):
+        return False  # resets in hours, not seconds: retrying only burns time
     if isinstance(exc, (TransientError, openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError)):
         return True
     if isinstance(exc, openai.APIStatusError):

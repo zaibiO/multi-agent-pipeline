@@ -41,11 +41,12 @@ The judge does not decide pass or fail. **Code does**: every criterion must reac
 | Failure | What happens |
 |---|---|
 | Rate limit (429), overload, 5xx, timeout, dropped connection | Retried with exponential backoff and full jitter, so parallel workers don't retry in lockstep |
+| Free tier's **daily** quota used up (429 `per-day`) | **Not** retried, because it resets in hours; nodes fall back or fail fast with the reason in the trace |
 | Free provider returns an empty reply | Treated as transient and retried |
 | Main model busy or down | OpenRouter's `models` fallback list routes the request to the next free model |
 | Bad request, auth error | **Not** retried, because the same call would fail the same way |
 | Model returns invalid JSON | One automatic repair round with the validation error; then the call fails |
-| Web search fails | The worker carries on from the model's own knowledge and says so; the error is logged in the trace |
+| Web search fails | Retried up to 3 times (free search engines fail about a third of the time). If it still fails, the worker carries on from the model's own knowledge and says so, and the error is logged in the trace |
 | A worker exhausts its retries | Recorded as `failed` with the error. Other workers carry on, and the writer states which part of the task is missing (`degraded`) |
 | Most workers fail | The gate stops before writing, rather than producing a report from too little evidence (`failed`) |
 | Planner fails | Falls back to researching the whole task as a single question (`degraded`) |
@@ -91,6 +92,8 @@ workers:
 judge: coverage=5, grounding=5, clarity=5, honesty=5
 ```
 
+A live run with the free model (`"Compare SQLite and PostgreSQL for a small web app"`, 3 workers) finished `ok` in 92 seconds with 6 LLM calls. The judge scored coverage, grounding, clarity and honesty all 5/5, and the report listed which sections had web sources and which relied on model knowledge because search failed for those workers.
+
 Every run reports per-worker status, attempts and latency, judge scores, and token usage by agent role. `--trace` saves all of it as JSON, including any search errors.
 
 ## Models
@@ -100,7 +103,7 @@ Every run reports per-worker status, attempts and latency, judge scores, and tok
 | `OPENROUTER_MODEL` | `nvidia/nemotron-3.5-super-vl:free` |
 | `OPENROUTER_FALLBACK_MODELS` | `google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free` |
 
-Any model on [openrouter.ai/models?q=free](https://openrouter.ai/models?q=free) works; the free list changes over time, so update these if a model disappears. Free models allow roughly 20 requests a minute with a daily cap, so parallelism defaults to 3 workers (`--concurrency`) and retries back off for up to 30 seconds. One run makes about 8–15 LLM calls. If OpenRouter replies *"No endpoints found matching your data policy"*, allow free-model endpoints in your [OpenRouter privacy settings](https://openrouter.ai/settings/privacy).
+Any model on [openrouter.ai/models?q=free](https://openrouter.ai/models?q=free) works; the free list changes over time, so update these if a model disappears. Free models allow roughly 20 requests a minute plus a small daily cap, which OpenRouter raises to 1,000 requests a day once you add $5 of credits. So parallelism defaults to 3 workers (`--concurrency`), per-minute limits are retried with backoff of up to 30 seconds, and the daily cap fails fast instead of retrying. One run makes about 6–15 LLM calls. If OpenRouter replies *"No endpoints found matching your data policy"*, allow free-model endpoints in your [OpenRouter privacy settings](https://openrouter.ai/settings/privacy).
 
 ## Design notes
 
@@ -124,7 +127,7 @@ agent_pipeline/
   runner.py       runs the graph and keeps partial results
   fake.py         scripted offline LLM and search for tests and --demo
   cli.py
-tests/            16 tests covering every failure path above
+tests/            18 tests covering every failure path above
 ```
 
 ## Tests
@@ -133,4 +136,4 @@ tests/            16 tests covering every failure path above
 pytest
 ```
 
-The tests run offline against a scripted LLM and a fake search. They cover the happy path, judge follow-ups, transient retry, an isolated worker failure, mass worker failure, permanent errors not being retried, planner fallback, the revision budget, the writer's LangGraph retry, permanent writer failure, judge failure, search results becoming sources, a search outage, JSON repair with model fallbacks, empty provider replies, and backoff timing.
+The tests run offline against a scripted LLM and a fake search. They cover the happy path, judge follow-ups, transient retry, an isolated worker failure, mass worker failure, permanent errors not being retried, planner fallback, the revision budget, the writer's LangGraph retry, permanent writer failure, judge failure, search results becoming sources, search retries, a search outage, daily-quota errors not being retried, JSON repair with model fallbacks, empty provider replies, and backoff timing.

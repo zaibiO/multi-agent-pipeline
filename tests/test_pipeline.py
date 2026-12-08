@@ -148,6 +148,30 @@ def test_search_outage_does_not_fail_workers():
     assert all(e.get("search_error", "").startswith("ConnectionError") for e in out.events if e["node"].startswith("worker:"))
 
 
+def test_web_search_retries_flaky_engines(monkeypatch):
+    import ddgs
+
+    from agent_pipeline.search import web_search
+
+    outcomes = [RuntimeError("DNS error"), [], [{"title": "T", "href": "https://x.example", "body": "B"}]]
+
+    class FlakyDDGS:
+        def text(self, query, max_results):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(ddgs, "DDGS", FlakyDDGS)
+    sleeps = []
+    hits = web_search("q", sleep=sleeps.append)
+    assert [h.url for h in hits] == ["https://x.example"] and sleeps == [1, 2]
+
+    outcomes[:] = [RuntimeError("down")] * 3
+    with pytest.raises(RuntimeError, match="down"):
+        web_search("q", sleep=sleeps.append)
+
+
 def test_llm_wrapper_repairs_json_and_uses_fallback_models(monkeypatch):
     from types import SimpleNamespace
 
@@ -182,6 +206,20 @@ def test_empty_provider_response_is_transient():
     with pytest.raises(Exception) as info:
         llm.text(role="worker", system="s", prompt="p")
     assert is_transient(info.value)
+
+
+def test_daily_quota_is_not_retried_but_rate_limit_is():
+    import httpx2
+    import openai
+
+    from agent_pipeline.reliability import is_transient
+
+    def rate_limit(message):
+        response = httpx2.Response(429, request=httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+        return openai.RateLimitError(message, response=response, body=None)
+
+    assert is_transient(rate_limit("Rate limit exceeded: free-models-per-min."))
+    assert not is_transient(rate_limit("Rate limit exceeded: free-models-per-day. Add 5 credits ..."))
 
 
 def test_call_with_retries_backs_off_then_raises():
